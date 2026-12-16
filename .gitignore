@@ -1,0 +1,35 @@
+# Whitelist: code, scripts, scene files, reports and small metrics only.
+/*
+!/.gitignore
+!/README.md
+!/CMakeLists.txt
+!/src/
+!/tools/
+!/surrogate/
+!/reports/
+!/research_notes/
+
+# tuning: scripts, renderer sources, scene files
+!/tuning/
+/tuning/*
+!/tuning/*.sh
+!/tuning/*.cu
+!/tuning/*.cpp
+!/tuning/scenes/
+/tuning/scenes/*
+!/tuning/scenes/*.scene
+
+# training runs: configs, logs and evaluation results, no checkpoints or caches
+!/runs/
+/runs/*
+!/runs/*.log
+!/runs/op_*/
+!/runs/sil_*/
+!/runs/unet_*/
+/runs/*/*
+!/runs/*/*.json
+!/runs/*/*.jsonl
+
+__pycache__/
+*.pyc
+*.pt

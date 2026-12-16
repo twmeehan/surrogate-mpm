@@ -1,0 +1,10 @@
+loaded 860 train, 82 val records in 6 s; model 5.84 M
+epoch 4: train 0.6445 | val rel_err median 0.942 mean 0.933 | err/tol median 4.47 (from b 4.84) | below tol 0.13 (from b 0.13) | 7.9 min
+epoch 9: train 0.6086 | val rel_err median 0.904 mean 0.907 | err/tol median 4.27 (from b 4.84) | below tol 0.13 (from b 0.13) | 15.9 min
+epoch 14: train 0.5976 | val rel_err median 0.902 mean 0.909 | err/tol median 4.22 (from b 4.84) | below tol 0.13 (from b 0.13) | 23.9 min
+epoch 19: train 0.5892 | val rel_err median 0.897 mean 0.902 | err/tol median 4.20 (from b 4.84) | below tol 0.13 (from b 0.13) | 31.8 min
+epoch 24: train 0.5818 | val rel_err median 0.890 mean 0.896 | err/tol median 4.14 (from b 4.84) | below tol 0.13 (from b 0.13) | 39.8 min
+epoch 29: train 0.5720 | val rel_err median 0.891 mean 0.899 | err/tol median 4.21 (from b 4.84) | below tol 0.13 (from b 0.13) | 48.4 min
+epoch 34: train 0.5694 | val rel_err median 0.880 mean 0.890 | err/tol median 4.05 (from b 4.84) | below tol 0.13 (from b 0.13) | 58.7 min
+epoch 39: train 0.5674 | val rel_err median 0.879 mean 0.890 | err/tol median 4.06 (from b 4.84) | below tol 0.15 (from b 0.13) | 70.6 min
+done in 70.6 min; best val rel_err mean 0.8898

@@ -1,0 +1,7 @@
+# A resting snow block with a flat plate (a plough) pushed through it.
+# Block: 0.6 long, 0.16 high, 0.5 deep, sitting on the floor (floor top at y 0.047).
+block  1.10 0.13 1.0   0.60 0.16 0.50  0   0 0 0
+# Plate: 0.05 thick, 0.30 high, 0.30 wide, starts left of the block,
+# moves right at 1.5 m/s from t = 0.15 s to t = 0.65 s (0.75 travelled), then stops.
+box    0.55 0.18 1.0   0.05 0.30 0.30  0
+move   0.15 0.65   1.5 0 0

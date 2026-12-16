@@ -1,0 +1,15 @@
+{
+ "cache": "runs/cache_cr",
+ "out": "runs/op_unet",
+ "epochs": 120,
+ "base": 16,
+ "levels": 5,
+ "batch": 4,
+ "lr": 0.001,
+ "no_op": false,
+ "seed": 0,
+ "params": 5843811,
+ "train": 860,
+ "val": 82,
+ "inputs": 51
+}

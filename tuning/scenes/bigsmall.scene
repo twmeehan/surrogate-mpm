@@ -1,0 +1,4 @@
+# A big and a small snowball thrown at each other. Speeds give nearly zero total momentum
+# (the big ball is 8x the mass), so the collision happens and settles near the middle of the floor.
+ball 0.70 0.36 1.0  0.10   1.5 1.0 0
+ball 1.45 0.36 1.0  0.05 -10.0 1.0 0

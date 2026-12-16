@@ -1,0 +1,18 @@
+{
+ "data": "data/v1",
+ "out": "runs/unet_l5_b16",
+ "epochs": 30,
+ "base": 16,
+ "levels": 5,
+ "batch": 4,
+ "lr": 0.001,
+ "workers": 10,
+ "max_train": 0,
+ "max_epoch_batches": 0,
+ "seed": 0,
+ "params": 5841219,
+ "train_records": 8197,
+ "val_records": 785,
+ "torch": "2.14.1+cu130",
+ "device": "NVIDIA GB10"
+}

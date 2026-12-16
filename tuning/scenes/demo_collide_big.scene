@@ -1,0 +1,3 @@
+# Two snowballs thrown at each other, the left one slightly bigger, meeting in the air above the middle of the floor.
+ball 0.55 0.40 1.0  0.08   5.5 1.6 0
+ball 1.45 0.40 1.0  0.065 -5.5 1.6 0

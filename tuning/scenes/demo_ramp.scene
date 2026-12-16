@@ -1,0 +1,4 @@
+# Snowball dropped onto a steep 40 degree ramp; it slides down toward a post.
+box     0.80 0.25 1.0  0.80 0.04 0.50  -40
+post    1.30 1.0  0.05 0.30
+ball    0.62 0.62 1.0  0.07   0 -3 0

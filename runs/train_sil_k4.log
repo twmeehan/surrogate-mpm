@@ -1,0 +1,8 @@
+860 train, 82 val records; k=4; model 5.84 M from runs/op_none_skip/best.pt
+start: val residual ratio after 4 its median 0.871 | iterations to tol from b 10.3, from prediction 9.8
+/home/timothy/Repos/MPM/surrogate/train_sil.py:191: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  tot += float(l_sil); tsup += float(sup); n += 1
+epoch 0: train log residual ratio -0.042 (ratio 0.959), sup 0.570 | 1280 s
+epoch 1: train log residual ratio -0.086 (ratio 0.917), sup 0.580 | 1333 s
+epoch 2: train log residual ratio -0.122 (ratio 0.885), sup 0.588 | 1265 s | val ratio median 0.865 | iterations to tol from b 10.3, from prediction 9.8 (worse on 5%)

@@ -1,0 +1,449 @@
+// Offline snow renderer. Reads frames/frame_XXXX.bin written by the solver and
+// writes render/frame_XXXX.png. Everything except file I/O runs on the GPU.
+//
+// Method (screen-space surface rendering):
+//   1. splat particles as spheres into a camera depth buffer
+//   2. splat them into a shadow map from the sun's point of view
+//   3. bilateral-smooth the camera depth so the particles read as one surface
+//   4. per pixel: normal from depth, sun + sky lighting, soft shadow,
+//      ambient occlusion, sparkle; ground plane and sky behind
+//
+// Usage: render [frames_dir] [out_dir] [radius] [lump] [smooth_r] [smooth_n] [smooth_z]
+#include <cuda_runtime.h>
+#include <zlib.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+
+// ---------------------------------------------------------------- vector math
+#define HD __host__ __device__ inline
+HD float3 operator+(float3 a, float3 b) { return make_float3(a.x + b.x, a.y + b.y, a.z + b.z); }
+HD float3 operator-(float3 a, float3 b) { return make_float3(a.x - b.x, a.y - b.y, a.z - b.z); }
+HD float3 operator*(float3 a, float3 b) { return make_float3(a.x * b.x, a.y * b.y, a.z * b.z); }
+HD float3 operator*(float3 a, float s)  { return make_float3(a.x * s, a.y * s, a.z * s); }
+HD float  dot(float3 a, float3 b)       { return a.x * b.x + a.y * b.y + a.z * b.z; }
+HD float3 cross(float3 a, float3 b) {
+    return make_float3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+HD float3 normalize(float3 a) { return a * (1.0f / sqrtf(fmaxf(dot(a, a), 1e-20f))); }
+HD float3 mix(float3 a, float3 b, float t) { return a * (1.0f - t) + b * t; }
+HD float  saturate(float x) { return fminf(fmaxf(x, 0.0f), 1.0f); }
+
+// ---------------------------------------------------------------- scene setup
+struct Camera {
+    float3 eye, right, up, fwd;
+    float  focal;       // pixels
+    int    W, H;        // internal (supersampled) resolution
+};
+
+struct Light {
+    float3 dir;         // unit vector pointing towards the sun
+    float3 right, up, center;
+    float  half;        // half-width of the orthographic shadow frustum
+    int    res;
+};
+
+struct Look {
+    float  radius   = 0.003f;    // particle radius (world units), about 1.15x the particle spacing
+    float  lump     = 1.1f;      // per-particle size variation: radius * (0.75 + lump * random)
+    int    smooth_r = 0;         // bilateral depth blur: radius in supersampled pixels (0: from particle size),
+    int    smooth_n = 3;         //   number of passes,
+    float  smooth_z = 0.0f;      //   and depth tolerance in world units (0: from particle size)
+    float  ground_y = 0.040f;    // where resting particles sit on the solver floor
+    float  dom_lo   = 0.047f;    // solver wall positions, for drawing the floor tile
+    float  dom_hi   = 0.953f;
+    float3 snow     = {0.93f, 0.95f, 0.98f};
+    float3 ground   = {0.20f, 0.26f, 0.36f};
+    float3 sun      = {1.95f, 1.80f, 1.55f};   // warm key light
+    float3 sky      = {0.40f, 0.52f, 0.80f};   // cool fill: gives snow its blue shadows
+    float3 horizon  = {0.62f, 0.74f, 0.90f};
+    float3 zenith   = {0.16f, 0.36f, 0.75f};
+};
+
+static const float NO_HIT = 1e30f;
+
+// ---------------------------------------------------------------- kernels
+__global__ void fill_kernel(float* buf, int n, float v) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) buf[i] = v;
+}
+
+// Positive floats order the same as their bit patterns, so atomicMin on the
+// bits gives a lock-free depth test.
+__device__ inline void depth_min(float* buf, int idx, float z) {
+    atomicMin((unsigned int*)&buf[idx], __float_as_uint(z));
+}
+
+__global__ void splat_camera_kernel(const float3* pos, int count, Camera c, float r, float lump, float* depth) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    float3 d = pos[i] - c.eye;
+    float  z = dot(d, c.fwd);
+    if (z < 0.05f) return;
+    float cx = c.W * 0.5f + c.focal * dot(d, c.right) / z;
+    float cy = c.H * 0.5f - c.focal * dot(d, c.up) / z;
+    // Vary the size per particle so the surface is lumpy like packed snow
+    // instead of perfectly flat; keyed on the index so it moves with the material.
+    unsigned int hsh = (unsigned int)i * 2654435761u; hsh ^= hsh >> 15; hsh *= 0x2c1b3c6du; hsh ^= hsh >> 12;
+    r *= 0.75f + lump * ((hsh & 0xFFFF) / 65535.0f);
+    float rp = c.focal * r / z;                       // radius in pixels
+
+    int x0 = max(0, (int)floorf(cx - rp)), x1 = min(c.W - 1, (int)ceilf(cx + rp));
+    int y0 = max(0, (int)floorf(cy - rp)), y1 = min(c.H - 1, (int)ceilf(cy + rp));
+    for (int y = y0; y <= y1; ++y)
+    for (int x = x0; x <= x1; ++x) {
+        float dx = (x + 0.5f - cx) / rp, dy = (y + 0.5f - cy) / rp;
+        float d2 = dx * dx + dy * dy;
+        if (d2 > 1.0f) continue;
+        depth_min(depth, y * c.W + x, z - r * sqrtf(1.0f - d2));   // front of the sphere
+    }
+}
+
+__global__ void splat_shadow_kernel(const float3* pos, int count, Light l, float r, float* sdepth) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    float3 d  = pos[i] - l.center;
+    float  t  = 10.0f - dot(d, l.dir);                // distance from the sun plane (> 0)
+    float  cx = (dot(d, l.right) / l.half + 1.0f) * 0.5f * l.res;
+    float  cy = (dot(d, l.up)    / l.half + 1.0f) * 0.5f * l.res;
+    float  rp = r / l.half * 0.5f * l.res;
+
+    int x0 = max(0, (int)floorf(cx - rp)), x1 = min(l.res - 1, (int)ceilf(cx + rp));
+    int y0 = max(0, (int)floorf(cy - rp)), y1 = min(l.res - 1, (int)ceilf(cy + rp));
+    for (int y = y0; y <= y1; ++y)
+    for (int x = x0; x <= x1; ++x) {
+        float dx = (x + 0.5f - cx) / rp, dy = (y + 0.5f - cy) / rp;
+        if (dx * dx + dy * dy > 1.0f) continue;
+        depth_min(sdepth, y * l.res + x, t - r);
+    }
+}
+
+// Bilateral blur of the depth buffer: merges the sphere bumps into a soft
+// surface without smearing across silhouettes.
+__global__ void smooth_kernel(const float* in, float* out, int W, int H, int radius, float sigma_z,
+                              int dir_x, int dir_y) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+
+    float z = in[y * W + x];
+    if (z >= NO_HIT * 0.5f) { out[y * W + x] = z; return; }
+
+    // One axis per call (horizontal, then vertical), so a wide blur stays cheap.
+    float sum = 0.0f, wsum = 0.0f;
+    float inv_s = 1.0f / (2.0f * radius * radius * 0.25f);
+    float inv_z = 1.0f / (2.0f * sigma_z * sigma_z);
+    for (int i = -radius; i <= radius; ++i) {
+        int xx = min(max(x + i * dir_x, 0), W - 1), yy = min(max(y + i * dir_y, 0), H - 1);
+        float zn = in[yy * W + xx];
+        if (zn >= NO_HIT * 0.5f) continue;
+        float dz = zn - z;
+        float w  = expf(-(i * i) * inv_s - dz * dz * inv_z);
+        sum += w * zn; wsum += w;
+    }
+    out[y * W + x] = sum / wsum;
+}
+
+__device__ inline float3 pixel_ray(const Camera& c, float x, float y) {
+    // Unnormalised, with unit length along fwd, so eye + ray * z has depth z.
+    return c.fwd + c.right * ((x - c.W * 0.5f) / c.focal) + c.up * ((c.H * 0.5f - y) / c.focal);
+}
+
+__device__ inline float hash3(float3 p) {
+    unsigned int h = (unsigned int)(int)floorf(p.x) * 73856093u
+                   ^ (unsigned int)(int)floorf(p.y) * 19349663u
+                   ^ (unsigned int)(int)floorf(p.z) * 83492791u;
+    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+    return (h & 0xFFFFFF) / 16777216.0f;
+}
+
+// Smooth 3D value noise in [0, 1], and its gradient: used to give the snow
+// surface a fine grain that the smoothed depth buffer no longer has.
+__device__ float vnoise(float3 p) {
+    float3 i = make_float3(floorf(p.x), floorf(p.y), floorf(p.z));
+    float3 f = p - i;
+    f = make_float3(f.x * f.x * (3 - 2 * f.x), f.y * f.y * (3 - 2 * f.y), f.z * f.z * (3 - 2 * f.z));
+    float v = 0.0f;
+    for (int c = 0; c < 8; ++c) {
+        float3 o = make_float3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
+        float  w = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y) * (o.z ? f.z : 1 - f.z);
+        v += w * hash3(i + o);
+    }
+    return v;
+}
+__device__ float3 vnoise_grad(float3 p) {
+    const float e = 0.35f;
+    return make_float3(vnoise(p + make_float3(e, 0, 0)) - vnoise(p - make_float3(e, 0, 0)),
+                       vnoise(p + make_float3(0, e, 0)) - vnoise(p - make_float3(0, e, 0)),
+                       vnoise(p + make_float3(0, 0, e)) - vnoise(p - make_float3(0, 0, e)));
+}
+
+// Fraction of the sun visible from P (percentage-closer filtering).
+__device__ float sun_visibility(const float* sdepth, const Light& l, float3 P, float bias) {
+    float3 d  = P - l.center;
+    float  t  = 10.0f - dot(d, l.dir);
+    float  fx = (dot(d, l.right) / l.half + 1.0f) * 0.5f * l.res;
+    float  fy = (dot(d, l.up)    / l.half + 1.0f) * 0.5f * l.res;
+    float lit = 0.0f;
+    for (int j = -3; j <= 3; ++j)
+    for (int i = -3; i <= 3; ++i) {
+        int x = (int)(fx + i * 1.3f), y = (int)(fy + j * 1.3f);
+        if (x < 0 || y < 0 || x >= l.res || y >= l.res) { lit += 1.0f; continue; }
+        lit += (t <= sdepth[y * l.res + x] + bias) ? 1.0f : 0.0f;
+    }
+    return lit / 49.0f;
+}
+
+__device__ float3 sky_color(const Look& k, float3 dir) {
+    float t = saturate(dir.y * 2.5f);
+    return mix(k.horizon, k.zenith, powf(t, 0.6f));
+}
+
+__device__ float3 shade_sample(const float* depth, const float* sdepth,
+                               const Camera& c, const Light& l, const Look& k, int x, int y) {
+    float3 ray  = pixel_ray(c, x + 0.5f, y + 0.5f);
+    float3 rdir = normalize(ray);
+    float  z    = depth[y * c.W + x];
+
+    float zg = (ray.y < -1e-5f) ? (k.ground_y - c.eye.y) / ray.y : NO_HIT;   // ground hit
+
+    // ---- sky
+    if (z >= NO_HIT * 0.5f && zg >= NO_HIT * 0.5f) return sky_color(k, rdir);
+
+    // ---- ground
+    if (zg < z) {
+        float3 P   = c.eye + ray * zg;
+        float  vis = sun_visibility(sdepth, l, P, 0.004f);
+        bool inside = P.x > k.dom_lo && P.x < k.dom_hi && P.z > k.dom_lo && P.z < k.dom_hi;
+        float3 alb = inside ? k.ground : k.ground * 0.6f;
+        // contact darkening: snow close to this point of the ground blocks some sky
+        float occ = 0.0f, occ_r = c.focal * 0.05f / zg;
+        for (int s = 0; s < 16; ++s) {
+            float a  = s * 2.39996f, rr = occ_r * sqrtf((s + 0.5f) / 16.0f);
+            int sx = min(max(x + (int)(cosf(a) * rr), 0), c.W - 1);
+            int sy = min(max(y + (int)(sinf(a) * rr), 0), c.H - 1);
+            float d = depth[sy * c.W + sx];
+            if (d < NO_HIT * 0.5f && fabsf(d - zg) < 0.10f) occ += 1.0f;
+        }
+        float3 col = alb * (k.sun * (l.dir.y * vis) + k.sky * (0.75f * (1.0f - 0.45f * occ / 16.0f)));
+        float  fog = 1.0f - expf(-0.035f * zg * sqrtf(dot(ray, ray)));
+        return mix(col, k.horizon, saturate(fog));
+    }
+
+    // ---- snow
+    float3 P = c.eye + ray * z;
+
+    // normal from depth: on each axis use the neighbour closer in depth
+    float zl = depth[y * c.W + max(x - 1, 0)],       zr = depth[y * c.W + min(x + 1, c.W - 1)];
+    float zu = depth[max(y - 1, 0) * c.W + x],       zd = depth[min(y + 1, c.H - 1) * c.W + x];
+    float3 ddx = (fabsf(zr - z) < fabsf(z - zl))
+               ? (c.eye + pixel_ray(c, x + 1.5f, y + 0.5f) * zr) - P
+               : P - (c.eye + pixel_ray(c, x - 0.5f, y + 0.5f) * zl);
+    float3 ddy = (fabsf(zd - z) < fabsf(z - zu))
+               ? (c.eye + pixel_ray(c, x + 0.5f, y + 1.5f) * zd) - P
+               : P - (c.eye + pixel_ray(c, x + 0.5f, y - 0.5f) * zu);
+    float3 n = normalize(cross(ddy, ddx));
+    float3 v = rdir * -1.0f;
+    if (dot(n, v) < 0.0f) n = n * -1.0f;
+
+    // screen-space ambient occlusion: darkens crevices and contact areas
+    float occ = 0.0f;
+    float ao_r = c.focal * 0.035f / z;
+    for (int s = 0; s < 20; ++s) {
+        float a  = s * 2.39996f;                       // golden-angle spiral
+        float rr = ao_r * sqrtf((s + 0.5f) / 20.0f);
+        int sx = min(max(x + (int)(cosf(a) * rr), 0), c.W - 1);
+        int sy = min(max(y + (int)(sinf(a) * rr), 0), c.H - 1);
+        float dz = z - depth[sy * c.W + sx];           // > 0: neighbour is in front
+        if (dz > 0.002f && dz < 0.08f) occ += saturate(dz / 0.015f);
+    }
+    float ao = 1.0f - 0.50f * occ / 20.0f;
+
+    // fine grain: two scales of noise tilt the normal slightly
+    float3 n_smooth = n;
+    n = normalize(n + vnoise_grad(P * 260.0f) * 0.22f + vnoise_grad(P * 900.0f) * 0.16f);
+
+    // Snow scatters light inside itself, so shadows on it are never black: a
+    // shadowed or back-facing patch still glows with blue light from within.
+    float vis  = sun_visibility(sdepth, l, P + n_smooth * 0.004f, 0.014f);
+    float ndl  = saturate((dot(n, l.dir) + 0.35f) / 1.35f);   // wrapped: light bleeds round the terminator
+    float lit  = ndl * (0.12f + 0.88f * vis);
+    float skyw = 0.60f + 0.40f * n.y;
+    float3 scatter = make_float3(0.20f, 0.36f, 0.72f) * (0.55f * (1.0f - lit) * (0.5f + 0.5f * ao));
+
+    float3 col = k.snow * (k.sun * lit + k.sky * (skyw * ao) + scatter);
+    col = col + k.snow * k.ground * (0.10f * saturate(-n.y) * ao);         // bounce off the ground
+
+    // sparkle: a few ice crystals catch the sun
+    float3 h    = normalize(l.dir + v);
+    float  spec = powf(saturate(dot(n, h)), 40.0f);
+    if (hash3(P * 1700.0f) > 0.992f) col = col + k.sun * (spec * vis * 3.0f);
+
+    return col;
+}
+
+__global__ void shade_kernel(const float* depth, const float* sdepth, Camera c, Light l, Look k,
+                             int ss, int outW, int outH, unsigned char* rgb) {
+    int X = blockIdx.x * blockDim.x + threadIdx.x;
+    int Y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (X >= outW || Y >= outH) return;
+
+    float3 acc = make_float3(0, 0, 0);
+    for (int j = 0; j < ss; ++j)
+    for (int i = 0; i < ss; ++i) {
+        float3 col = shade_sample(depth, sdepth, c, l, k, X * ss + i, Y * ss + j);
+        // tone map per sample so bright sparkles don't alias
+        col = make_float3(1.0f - expf(-col.x * 0.76f), 1.0f - expf(-col.y * 0.76f), 1.0f - expf(-col.z * 0.76f));
+        acc = acc + col;
+    }
+    acc = acc * (1.0f / (ss * ss));
+
+    unsigned char* o = &rgb[3 * (Y * outW + X)];
+    o[0] = (unsigned char)(255.0f * powf(saturate(acc.x), 1.0f / 2.2f) + 0.5f);
+    o[1] = (unsigned char)(255.0f * powf(saturate(acc.y), 1.0f / 2.2f) + 0.5f);
+    o[2] = (unsigned char)(255.0f * powf(saturate(acc.z), 1.0f / 2.2f) + 0.5f);
+}
+
+// ---------------------------------------------------------------- PNG output
+static void png_chunk(FILE* f, const char* type, const unsigned char* data, unsigned len) {
+    unsigned char hdr[8] = {(unsigned char)(len >> 24), (unsigned char)(len >> 16),
+                            (unsigned char)(len >> 8), (unsigned char)len,
+                            (unsigned char)type[0], (unsigned char)type[1],
+                            (unsigned char)type[2], (unsigned char)type[3]};
+    std::fwrite(hdr, 1, 8, f);
+    if (len) std::fwrite(data, 1, len, f);
+    unsigned long crc = crc32(0L, hdr + 4, 4);
+    if (len) crc = crc32(crc, data, len);
+    unsigned char c[4] = {(unsigned char)(crc >> 24), (unsigned char)(crc >> 16),
+                          (unsigned char)(crc >> 8), (unsigned char)crc};
+    std::fwrite(c, 1, 4, f);
+}
+
+static bool write_png(const std::string& path, const unsigned char* rgb, int W, int H) {
+    std::vector<unsigned char> raw((size_t)H * (3 * W + 1));
+    for (int y = 0; y < H; ++y) {
+        raw[(size_t)y * (3 * W + 1)] = 0;                               // filter: none
+        std::memcpy(&raw[(size_t)y * (3 * W + 1) + 1], rgb + (size_t)y * 3 * W, 3 * W);
+    }
+    uLongf clen = compressBound(raw.size());
+    std::vector<unsigned char> comp(clen);
+    if (compress2(comp.data(), &clen, raw.data(), raw.size(), 4) != Z_OK) return false;
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const unsigned char sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::fwrite(sig, 1, 8, f);
+    unsigned char ihdr[13] = {(unsigned char)(W >> 24), (unsigned char)(W >> 16), (unsigned char)(W >> 8), (unsigned char)W,
+                              (unsigned char)(H >> 24), (unsigned char)(H >> 16), (unsigned char)(H >> 8), (unsigned char)H,
+                              8, 2, 0, 0, 0};                           // 8-bit RGB
+    png_chunk(f, "IHDR", ihdr, 13);
+    png_chunk(f, "IDAT", comp.data(), (unsigned)clen);
+    png_chunk(f, "IEND", nullptr, 0);
+    std::fclose(f);
+    return true;
+}
+
+// ---------------------------------------------------------------- main
+int main(int argc, char** argv) {
+    std::string in_dir  = argc > 1 ? argv[1] : "frames";
+    std::string out_dir = argc > 2 ? argv[2] : "render";
+    mkdir(out_dir.c_str(), 0755);
+
+    const int outW = 1280, outH = 720, ss = 2;      // 2x2 supersampling
+    Look look;
+    if (argc > 3) look.radius = (float)std::atof(argv[3]);   // particle radius override
+    if (argc > 4) look.lump     = (float)std::atof(argv[4]);
+    if (argc > 5) look.smooth_r = std::atoi(argv[5]);
+    if (argc > 6) look.smooth_n = std::atoi(argv[6]);
+    if (argc > 7) look.smooth_z = (float)std::atof(argv[7]);
+
+    Camera cam;
+    cam.W = outW * ss; cam.H = outH * ss;
+    cam.eye = make_float3(0.88f, 0.60f, 2.45f);
+    float3 target = make_float3(0.50f, 0.29f, 0.50f);
+    cam.fwd   = normalize(target - cam.eye);
+    cam.right = normalize(cross(cam.fwd, make_float3(0, 1, 0)));
+    cam.up    = cross(cam.right, cam.fwd);
+    cam.focal = (cam.H * 0.5f) / tanf(0.5f * 30.0f * 3.14159265f / 180.0f);
+
+    Light sun;
+    sun.dir    = normalize(make_float3(0.55f, 0.75f, 0.45f));
+    sun.right  = normalize(cross(make_float3(0, 1, 0), sun.dir));
+    sun.up     = cross(sun.dir, sun.right);
+    sun.center = make_float3(0.5f, 0.5f, 0.5f);
+    sun.half   = 0.9f;
+    sun.res    = 2048;
+
+    const int npix = cam.W * cam.H, nshadow = sun.res * sun.res;
+    float *depth_a, *depth_b, *sdepth;
+    unsigned char* d_rgb;
+    cudaMalloc(&depth_a, npix * sizeof(float));
+    cudaMalloc(&depth_b, npix * sizeof(float));
+    cudaMalloc(&sdepth, nshadow * sizeof(float));
+    cudaMalloc(&d_rgb, (size_t)3 * outW * outH);
+    std::vector<unsigned char> rgb((size_t)3 * outW * outH);
+
+    float3* d_pos = nullptr;
+    int capacity = 0, frame = 0;
+    std::vector<float3> pos;
+    const int B = 256;
+    const dim3 blk2(16, 16);
+
+    for (;; ++frame) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "/frame_%04d.bin", frame);
+        FILE* f = std::fopen((in_dir + name).c_str(), "rb");
+        if (!f) break;
+        int count = 0;
+        if (std::fread(&count, sizeof(int), 1, f) != 1 || count <= 0) { std::fclose(f); break; }
+        pos.resize(count);
+        size_t got = std::fread(pos.data(), sizeof(float3), count, f);
+        std::fclose(f);
+        if (got != (size_t)count) { std::printf("frame %d is truncated, stopping\n", frame); break; }
+
+        if (count > capacity) {
+            cudaFree(d_pos);
+            cudaMalloc(&d_pos, count * sizeof(float3));
+            capacity = count;
+        }
+        cudaMemcpy(d_pos, pos.data(), count * sizeof(float3), cudaMemcpyHostToDevice);
+
+        fill_kernel<<<(npix + B - 1) / B, B>>>(depth_a, npix, NO_HIT);
+        fill_kernel<<<(nshadow + B - 1) / B, B>>>(sdepth, nshadow, NO_HIT);
+        splat_camera_kernel<<<(count + B - 1) / B, B>>>(d_pos, count, cam, look.radius, look.lump, depth_a);
+        splat_shadow_kernel<<<(count + B - 1) / B, B>>>(d_pos, count, sun, look.radius, sdepth);
+
+        dim3 grid_in((cam.W + 15) / 16, (cam.H + 15) / 16);
+        // Blur about one particle width, so separate spheres merge into a surface.
+        const float rp = cam.focal * look.radius / 2.0f;                 // particle radius in pixels at mid-scene
+        const int   sr = look.smooth_r > 0 ? look.smooth_r : min(max((int)(1.2f * rp + 0.5f), 4), 28);
+        const float sz = look.smooth_z > 0 ? look.smooth_z : 1.5f * look.radius;
+        for (int pass = 0; pass < look.smooth_n; ++pass) {
+            smooth_kernel<<<grid_in, blk2>>>(depth_a, depth_b, cam.W, cam.H, sr, sz, 1, 0);
+            smooth_kernel<<<grid_in, blk2>>>(depth_b, depth_a, cam.W, cam.H, sr, sz, 0, 1);
+        }
+
+        dim3 grid_out((outW + 15) / 16, (outH + 15) / 16);
+        shade_kernel<<<grid_out, blk2>>>(depth_a, sdepth, cam, sun, look, ss, outW, outH, d_rgb);
+        cudaMemcpy(rgb.data(), d_rgb, rgb.size(), cudaMemcpyDeviceToHost);
+
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) { std::printf("CUDA error: %s\n", cudaGetErrorString(err)); return 1; }
+
+        std::snprintf(name, sizeof(name), "/frame_%04d.png", frame);
+        if (!write_png(out_dir + name, rgb.data(), outW, outH)) {
+            std::printf("could not write %s%s\n", out_dir.c_str(), name);
+            return 1;
+        }
+        if (frame % 20 == 0) std::printf("rendered frame %d\n", frame);
+    }
+
+    std::printf("%d frames written to %s/\n", frame, out_dir.c_str());
+    cudaFree(d_pos); cudaFree(depth_a); cudaFree(depth_b); cudaFree(sdepth); cudaFree(d_rgb);
+    return frame > 0 ? 0 : 1;
+}
